@@ -127,49 +127,106 @@ def mode_dump(args, stems, arms):
 
 
 def mode_count(args, stems, arms):
-    """Wrap the two module-level density functions. Each is called exactly once
-    per entry into its branch and receives that frame's activations, so the
-    branch-entry and injection counts are exact and need no knowledge of the
-    surrounding control flow."""
-    print("kind,stem,arm,frames,beat_frames,beat_injections,"
-          "down_blocks,down_injections,beat_pop_end,down_pop_end")
-    real_beat, real_down = pfc.beat_densities, pfc.down_densities
+    """Structural op inventory, by wrapping three module-level callables.
+
+    The wrappers exploit the fixed order inside one frame of `process()`:
+
+        [downbeat branch, only when the beat gate opens]
+            motion: one `np.random.choice(..., 1, p=...)` per last-state particle
+            `down_densities(both_activations[i], ...)`   <- exactly one call
+            `universal_resample(down_particles, ...)`    <- exactly one call
+        [beat branch, every frame]
+            motion: one `np.random.choice(..., 1, p=...)` per last-state particle
+            `beat_densities(activations[i], ...)`        <- exactly one call
+            `universal_resample(particles, ...)`         <- only when act > 0.1
+
+    So a draw counter that is flushed by whichever densities function is reached
+    next attributes the Python-level motion loop exactly, and a flag set by that
+    same call attributes the resample that follows it. Each densities function
+    also receives its own frame's activations, which is what makes the injection
+    counts exact without any knowledge of the surrounding control flow.
+
+    Nothing here is timed: the wrappers cost more than what they measure.
+    """
+    print("kind,stem,arm,frames,beat_frames,beat_injections,down_blocks,"
+          "down_injections,beat_motion_draws,down_motion_draws,beat_resamples,"
+          "down_resamples,beat_pop_sum,down_pop_sum,beat_pop_end,down_pop_end")
+    real_beat = pfc.beat_densities
+    real_down = pfc.down_densities
+    real_resample = pfc.universal_resample
+    real_choice = np.random.choice
     tally = {}
+    state = {"pending_draws": 0, "branch": None}
+
+    def counting_choice(a, size=None, replace=True, p=None):
+        # The motion loops are the only `p=`-weighted single draws; the trim
+        # step uses `replace=False` and no `p`.
+        if p is not None and size == 1:
+            state["pending_draws"] += 1
+        return real_choice(a, size=size, replace=replace, p=p)
 
     def counting_beat(observations, om, st):
         tally["beat_frames"] += 1
+        tally["beat_motion_draws"] += state["pending_draws"]
+        state["pending_draws"] = 0
+        state["branch"] = "beat"
         if observations > BEAT_INJECT_THRESHOLD:
             tally["beat_injections"] += 1
         return real_beat(observations, om, st)
 
     def counting_down(observations, om, st):
         tally["down_blocks"] += 1
+        tally["down_motion_draws"] += state["pending_draws"]
+        state["pending_draws"] = 0
+        state["branch"] = "down"
         if observations[1] > DOWN_INJECT_THRESHOLD:
             tally["down_injections"] += 1
         return real_down(observations, om, st)
 
-    pfc.beat_densities, pfc.down_densities = counting_beat, counting_down
+    def counting_resample(particles, weights):
+        tally[f"{state['branch']}_resamples"] += 1
+        tally[f"{state['branch']}_pop_sum"] += len(particles)
+        return real_resample(particles, weights)
+
+    pfc.beat_densities = counting_beat
+    pfc.down_densities = counting_down
+    pfc.universal_resample = counting_resample
+    np.random.choice = counting_choice
     try:
         for stem in stems:
             acts = load_acts(os.path.join(args.acts_dir, f"{stem}.acts.f32"))
             for name, (beat, down) in arms:
-                tally.update(beat_frames=0, beat_injections=0,
-                             down_blocks=0, down_injections=0)
+                tally.update(beat_frames=0, beat_injections=0, down_blocks=0,
+                             down_injections=0, beat_motion_draws=0,
+                             down_motion_draws=0, beat_resamples=0,
+                             down_resamples=0, beat_pop_sum=0, down_pop_sum=0)
+                state["pending_draws"] = 0
+                state["branch"] = None
                 est = make_cascade(beat, down, args.seed)
                 est.process(acts)
                 print(f"count,{stem},{name},{len(acts)},"
                       f"{tally['beat_frames']},{tally['beat_injections']},"
                       f"{tally['down_blocks']},{tally['down_injections']},"
+                      f"{tally['beat_motion_draws']},{tally['down_motion_draws']},"
+                      f"{tally['beat_resamples']},{tally['down_resamples']},"
+                      f"{tally['beat_pop_sum']},{tally['down_pop_sum']},"
                       f"{len(est.particles)},{len(est.down_particles)}",
                       flush=True)
     finally:
-        pfc.beat_densities, pfc.down_densities = real_beat, real_down
+        pfc.beat_densities = real_beat
+        pfc.down_densities = real_down
+        pfc.universal_resample = real_resample
+        np.random.choice = real_choice
 
 
 def mode_longrun(args, stems, arms):
     stem = args.stem or stems[0]
     base = load_acts(os.path.join(args.acts_dir, f"{stem}.acts.f32"))
-    total = max(int(round(args.minutes * 60 * 50)), args.block_frames)
+    # Honour the requested duration even when it is shorter than one block --
+    # rounding up to a full block would report a longer run than was asked for.
+    total = int(round(args.minutes * 60 * 50))
+    if total < 1:
+        sys.exit("FATAL: --minutes must request at least one frame")
     reps = -(-total // len(base))
     acts = np.tile(base, (reps, 1))[:total]
     print("kind,arm,block,frames_done,seconds,beat_pop,down_pop")
